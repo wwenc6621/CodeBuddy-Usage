@@ -72,23 +72,30 @@ function applyWal(db: Buffer, walPath: string, dbPageSize: number): Buffer {
   return img;
 }
 
-export function readValueByKeyMatch(
+/**
+ * 按键匹配读取 ItemTable 中所有命中的值，并按 rowid 升序返回。
+ *
+ * 为什么需要返回多个：SecretStorage 的条目在 key 变化（例如 CodeBuddy 换过扩展 ID）
+ * 或历史写入残留时可能同时存在多条，旧实现取「第一条」很容易取到早已失效的旧 token。
+ * `INSERT OR REPLACE` 会分配新的 rowid，因此**数组最后一个元素就是最近写入的那条**。
+ */
+export function readValuesByKeyMatch(
   filePath: string,
   match: (key: string) => boolean
-): string | undefined {
+): string[] {
   let buf: Buffer;
   try {
     buf = fs.readFileSync(filePath);
   } catch {
-    return undefined;
+    return [];
   }
   if (buf.length < 100 || buf.subarray(0, 16).toString("latin1") !== "SQLite format 3\u0000") {
-    return undefined;
+    return [];
   }
   const pageSize = buf.readUInt16BE(16) === 1 ? 65536 : buf.readUInt16BE(16);
   const reserved = buf[20];
   const usable = pageSize - reserved;
-  if (pageSize <= 0 || usable <= 0) return undefined;
+  if (pageSize <= 0 || usable <= 0) return [];
   // 先叠加未回写的 WAL 页，保证读到的是最新提交的数据
   buf = applyWal(buf, `${filePath}-wal`, pageSize);
 
@@ -179,48 +186,64 @@ export function readValueByKeyMatch(
     return out;
   };
 
-  /** 遍历 table B-tree，命中即返回 */
-  const walk = <T>(
+  /**
+   * 深度优先遍历 table B-tree 的每一行（rowid 升序），并对每行调用 visit。
+   * 不做提前终止：需要拿全所有命中项，才能选到最近写入的那条。
+   */
+  const walk = (
     pageNo: number,
-    visit: (cols: Array<string | number | undefined>) => T | undefined
-  ): T | undefined => {
+    visit: (cols: Array<string | number | undefined>) => void
+  ): void => {
     const pg = page(pageNo);
     const h = headerOffset(pageNo);
-    if (pg.length < h + 8) return undefined;
+    if (pg.length < h + 8) return;
     const type = pg[h];
     const numCells = pg.readUInt16BE(h + 3);
     if (type === 13) {
       for (let i = 0; i < numCells; i++) {
         const cellOff = pg.readUInt16BE(h + 8 + i * 2);
         if (cellOff + 2 > pg.length) continue;
-        const r = visit(parseRecord(payloadAt(pg, cellOff)));
-        if (r !== undefined) return r;
+        visit(parseRecord(payloadAt(pg, cellOff)));
       }
-      return undefined;
+      return;
     }
     if (type === 5) {
       for (let i = 0; i < numCells; i++) {
         const child = pg.readUInt32BE(pg.readUInt16BE(h + 12 + i * 2));
-        const r = walk(child, visit);
-        if (r !== undefined) return r;
+        walk(child, visit);
       }
       // 最右子页指针对存在页头 offset 8
-      return walk(pg.readUInt32BE(h + 8), visit);
+      walk(pg.readUInt32BE(h + 8), visit);
+      return;
     }
-    return undefined;
   };
 
   // sqlite_master 的 schema：type, name, tbl_name, rootpage, sql
-  const rootPage = walk<number>(1, (cols) =>
-    cols[1] === "ItemTable" ? Number(cols[3]) : undefined
-  );
-  if (!rootPage) return undefined;
+  let rootPage: number | undefined;
+  walk(1, (cols) => {
+    if (rootPage == null && cols[1] === "ItemTable") rootPage = Number(cols[3]);
+  });
+  if (!rootPage) return [];
 
   // ItemTable 的列：(key, value)
-  return walk<string>(rootPage, (cols) => {
+  const values: string[] = [];
+  walk(rootPage, (cols) => {
     const key = cols[0];
-    if (typeof key !== "string" || !match(key)) return undefined;
+    if (typeof key !== "string" || !match(key)) return;
     const value = cols[1];
-    return typeof value === "string" ? value : undefined;
+    if (typeof value === "string") values.push(value);
   });
+  return values;
+}
+
+/**
+ * 按键匹配读取**最近写入**的一条值（兼容旧调用方）。
+ * 同一 key 被 `INSERT OR REPLACE` 重写后 rowid 会变大，因此取数组最后一项。
+ */
+export function readValueByKeyMatch(
+  filePath: string,
+  match: (key: string) => boolean
+): string | undefined {
+  const values = readValuesByKeyMatch(filePath, match);
+  return values.length > 0 ? values[values.length - 1] : undefined;
 }

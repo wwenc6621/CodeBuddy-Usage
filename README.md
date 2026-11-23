@@ -32,6 +32,10 @@
 - **macOS**：钥匙串。首次读取会弹一次授权框（可能需要输入开机密码），点「始终允许」即可；
 - **Windows**：DPAPI（当前用户范围），直接解密，无需任何交互。
 
+> 同一台机器装了多个 VS Code 衍生产品（VS Code / CodeBuddy / Trae / Cursor / Qoder 等）时，
+> 扩展会**优先读当前 IDE** 的登录态，其次按 `state.vscdb` 最近写入时间读取其它目录；
+> 已经过期的 token 不会抢占可用 token。
+
 读完这一次后，扩展会把 token 缓存进自己的 SecretStorage（读写它不需要任何授权），
 **此后直到 token 临近过期（约 60 天）都不会再访问系统凭据**。
 如果某次读取失败，扩展**不会反复请求**，而是转为提示你手动粘贴一次 token。
@@ -81,6 +85,10 @@
 | 数字一直不变                 | 点一下状态栏手动刷新                                                   |
 | 提示要授权（macOS 钥匙串）   | 首次弹窗里点「始终允许」，之后不会再弹；仍不行就手动粘贴 Access Token    |
 | 用的是国际站                 | 设置里把 `apiBase` 改成 `https://www.workbuddy.ai`                      |
+| CodeBuddy 登录正常，但点「重新读取」没反应（Windows 多 IDE） | 一般是读到了别的产品目录里的旧 token；执行 `CodeBuddy Usage: 显示日志`，查看 `auto-read start` 与各宿主的 `token exp=… usable=…` |
+
+排查登录问题时，`Ctrl/Cmd + Shift + P` → **`CodeBuddy Usage: 显示日志`** 可打开输出面板，
+其中会记录每次读取的候选宿主、token 过期时间、是否绕过缓存以及 401 重试等信息。
 
 ---
 

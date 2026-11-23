@@ -33,6 +33,8 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.setAuthLogger = setAuthLogger;
+exports.setPreferredHost = setPreferredHost;
 exports.jwtExpiry = jwtExpiry;
 exports.jwtNickname = jwtNickname;
 exports.invalidateAuth = invalidateAuth;
@@ -94,90 +96,169 @@ const PRODUCT_NAMES = [
     "Kiro",
     "Qoder",
 ];
+let logSink;
+/**
+ * 注入鉴权诊断日志出口。
+ * 读取登录态涉及「多 IDE 并存 / DPAPI / WAL」等系统细节，出问题时必须能在输出面板看到具体卡在哪一步。
+ */
+function setAuthLogger(sink) {
+    logSink = sink;
+}
+/** 写一条诊断日志；日志本身失败不影响鉴权主流程 */
+function logAuth(message) {
+    try {
+        logSink?.(message);
+    }
+    catch {
+        /* 忽略日志异常 */
+    }
+}
+/** 把毫秒时间戳格式化为便于阅读的 ISO 字符串（无值时返回 "-"） */
+function fmtTime(ms) {
+    return ms == null ? "-" : new Date(ms).toISOString();
+}
+/**
+ * 当前 IDE 对应的产品目录名（例如 "Trae CN"）。
+ * 由扩展在 activate 时用 `vscode.env.appName` 映射后注入，用于优先读取**当前 IDE** 的登录态，
+ * 避免机器上同时装着 VS Code / CodeBuddy / Trae 时读到别处残留的旧 token。
+ */
+let preferredHostLabel;
+/** 注入当前 IDE 的产品目录名（见 hostCandidates 的 label） */
+function setPreferredHost(label) {
+    preferredHostLabel = label;
+}
+/** 取文件最后修改时间；不存在时返回 0 */
+function fileMtime(filePath) {
+    try {
+        return fs.statSync(filePath).mtimeMs;
+    }
+    catch {
+        return 0;
+    }
+}
+/**
+ * 候选宿主排序：当前 IDE 永远排第一，其余按 `state.vscdb` / `-wal` 的最近写入时间倒序。
+ *
+ * 为什么呢：Windows 用户经常同时装着 VS Code 和 CodeBuddy / Trae，每个产品目录下都可能有
+ * 一份 CodeBuddy 残留登录态。旧实现固定按 PRODUCT_NAMES 顺序取「第一个能读出 token 的宿主」，
+ * 一旦 Code 目录里留着过期 token，就永远轮不到真正在用的 IDE。
+ */
+function orderHosts(hosts) {
+    if (hosts.length <= 1)
+        return hosts;
+    const preferred = preferredHostLabel?.toLowerCase();
+    const rest = [...hosts];
+    rest.sort((a, b) => {
+        if (preferred) {
+            const pa = a.label.toLowerCase() === preferred ? 1 : 0;
+            const pb = b.label.toLowerCase() === preferred ? 1 : 0;
+            if (pa !== pb)
+                return pb - pa;
+        }
+        const ta = Math.max(fileMtime(a.dbPath), fileMtime(`${a.dbPath}-wal`));
+        const tb = Math.max(fileMtime(b.dbPath), fileMtime(`${b.dbPath}-wal`));
+        return tb - ta;
+    });
+    return rest;
+}
 function hostCandidates() {
     if (process.platform === "darwin") {
         const base = path.join(os.homedir(), "Library/Application Support");
-        return PRODUCT_NAMES.map((app) => ({
+        return orderHosts(PRODUCT_NAMES.map((app) => ({
             label: app,
             dbPath: path.join(base, app, "User/globalStorage/state.vscdb"),
             keychainService: `${app} Safe Storage`,
             keychainAccount: `${app} Key`,
-        }));
+        })));
     }
     if (process.platform === "win32") {
         // Windows 上登录态与密钥都在 %APPDATA%\<Product> 下
         const appData = process.env.APPDATA ?? path.join(os.homedir(), "AppData", "Roaming");
-        return PRODUCT_NAMES.map((app) => ({
+        return orderHosts(PRODUCT_NAMES.map((app) => ({
             label: app,
             dbPath: path.join(appData, app, "User", "globalStorage", "state.vscdb"),
             localStatePath: path.join(appData, app, "Local State"),
-        }));
+        })));
     }
     // Linux 的 safeStorage 走 keyring（libsecret / kwallet），尚未适配，先走手动 accessToken
     return [];
 }
-/** 用 Node 内置 node:sqlite 读取（Node 22.5+；部分宿主未启用则抛错） */
-function readValueViaNodeSqlite(dbPath, sql) {
+/** 用 Node 内置 node:sqlite 读取所有命中行（Node 22.5+；部分宿主未启用则抛错） */
+function readValuesViaNodeSqlite(dbPath, sql) {
     try {
         // eslint-disable-next-line @typescript-eslint/no-var-requires
         const mod = require("node:sqlite");
         const db = new mod.DatabaseSync(dbPath, { readOnly: true });
         try {
-            const row = db.prepare(sql).get();
-            return row?.value != null ? String(row.value) : undefined;
+            const rows = db.prepare(sql).all() ?? [];
+            return rows
+                .map((row) => (row?.value != null ? String(row.value) : ""))
+                .filter((value) => value.length > 0);
         }
         finally {
             db.close?.();
         }
     }
     catch {
-        return undefined;
+        return [];
     }
 }
-/** 用系统 sqlite3 命令读取（macOS / 多数 Linux 自带；Windows 通常没有） */
-async function readValueViaCli(dbPath, sql) {
+/** 用系统 sqlite3 命令读取所有命中行（macOS / 多数 Linux 自带；Windows 通常没有） */
+async function readValuesViaCli(dbPath, sql) {
     try {
         const { stdout } = await execFileAsync("sqlite3", [dbPath, sql], {
             maxBuffer: 64 * 1024 * 1024,
             timeout: 30000,
         });
-        const raw = String(stdout).trim();
-        return raw || undefined;
+        return String(stdout)
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter(Boolean);
     }
     catch {
-        return undefined;
+        return [];
     }
 }
-const SECRET_SQL = `select value from ItemTable where key like '%${SECRET_KEY}"}%'`;
 /**
- * 依次尝试三种方式读取 state.vscdb 中的密文原文：
+ * 只按「尾部键名」模糊匹配，不再拼 `"}` 之类与 key 字段顺序强相关的后缀：
+ * 不同 VS Code 衍生产品写 SecretStorage 的 JSON 字段顺序并不完全一致，
+ * 旧 SQL 在部分宿主上会一条都匹配不到（随后退回内置解析器，Windows 上尤其明显）。
+ */
+const SECRET_SQL = `select value from ItemTable where key like '%new.accessToken%' order by rowid`;
+/**
+ * 依次尝试三种方式读取 state.vscdb 中所有匹配的密文原文：
  * 官方 node:sqlite → 系统 sqlite3 命令 → 内置最小解析器（Windows 上通常走这条）。
  */
-async function readSecretRaw(dbPath) {
+async function readSecretRaws(dbPath) {
     if (!fs.existsSync(dbPath))
-        return undefined;
-    const viaNode = readValueViaNodeSqlite(dbPath, SECRET_SQL);
-    if (viaNode)
+        return [];
+    const viaNode = readValuesViaNodeSqlite(dbPath, SECRET_SQL);
+    if (viaNode.length > 0)
         return viaNode;
-    const viaCli = await readValueViaCli(dbPath, SECRET_SQL);
-    if (viaCli)
+    const viaCli = await readValuesViaCli(dbPath, SECRET_SQL);
+    if (viaCli.length > 0)
         return viaCli;
-    return (0, sqlite_reader_1.readValueByKeyMatch)(dbPath, (key) => key.includes(SECRET_KEY));
+    return (0, sqlite_reader_1.readValuesByKeyMatch)(dbPath, (key) => key.includes(SECRET_KEY));
 }
-/** 读取加密后的 secret（Buffer） */
-async function readEncryptedSecret(dbPath) {
-    const raw = (await readSecretRaw(dbPath))?.trim();
-    if (!raw)
-        return undefined;
-    try {
-        const parsed = JSON.parse(raw);
-        if (parsed && Array.isArray(parsed.data))
-            return Buffer.from(parsed.data);
+/**
+ * 读取加密后的 secret（Buffer），按「最近写入」倒序返回：
+ * 同一台机器上可能残留多条同名 secret（换过扩展 ID / 历史写入），
+ * 先试最新的那条，避免一上来就拿到过期 token。
+ */
+async function readEncryptedSecrets(dbPath) {
+    const raws = await readSecretRaws(dbPath);
+    const out = [];
+    for (const raw of raws.reverse()) {
+        try {
+            const parsed = JSON.parse(raw.trim());
+            if (parsed && Array.isArray(parsed.data))
+                out.push(Buffer.from(parsed.data));
+        }
+        catch {
+            /* 非常规数据，忽略 */
+        }
     }
-    catch {
-        /* 非常规数据，忽略 */
-    }
-    return undefined;
+    return out;
 }
 /**
  * macOS：从钥匙串取 safeStorage 密钥并派生 AES key。
@@ -241,7 +322,9 @@ async function readWindowsKey(localStatePath) {
     ].join(";");
     try {
         const encoded = Buffer.from(script, "utf16le").toString("base64");
-        const { stdout } = await execFileAsync(powershellPath(), ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], { timeout: 60000 });
+        // -ExecutionPolicy Bypass：部分企业机把 PowerShell 策略设为 AllSigned/Restricted，
+        // 会直接拒绝执行 -EncodedCommand 传进来的脚本，表现为「拿到了 Local State 却解不开密钥」。
+        const { stdout } = await execFileAsync(powershellPath(), ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], { timeout: 60000 });
         const key = Buffer.from(String(stdout).trim(), "base64");
         if (!key.length)
             return { error: "DPAPI returned empty key" };
@@ -294,7 +377,8 @@ function decryptSecret(enc, key) {
  * 明文头部可能因分片存储被截断（JSON 不完整），故用正则而非 JSON.parse。
  */
 function extractAccessToken(plain) {
-    const m = plain.match(/"accessToken":"([^"]+)"/);
+    // 兼容 camelCase / snake_case 两种会话字段命名；登录态明文可能被分片截断，不能用 JSON.parse
+    const m = plain.match(/"(?:accessToken|access_token)":"([^"]+)"/);
     return m?.[1];
 }
 /**
@@ -358,27 +442,53 @@ function jwtNickname(token) {
     const nickname = jwtPayload(token)?.nickname;
     return typeof nickname === "string" && nickname ? nickname : undefined;
 }
-/** 自动读取 CodeBuddy 登录态里的 accessToken（顺带取账号信息） */
+/** token 是否可用：拿不到 exp（非 JWT）时交给服务端 401 兜底判定 */
+function tokenUsable(expiresAt, now) {
+    return expiresAt == null || expiresAt > now;
+}
+/**
+ * 自动读取 CodeBuddy 登录态里的 accessToken（顺带取账号信息）。
+ *
+ * 关键策略：
+ *  - 先读当前 IDE（preferredHost 排第一），再按最近写入时间读其它产品目录；
+ *  - 同一宿主里有多条同名 secret 时，从最近写入的一条开始尝试；
+ *  - **遇到过期 token 不立刻返回**，继续找下一个宿主，直到拿到未过期 token；
+ *  - 全部过期时返回 exp 最大的那条，仅用于给出「auto token expired (宿主)」的明确提示。
+ *
+ * 旧实现「第一个读出 token 的宿主即返回」在 Windows 上很容易命中 VS Code 目录里
+ * 早已失效的残留 token，而真正在用的 CodeBuddy / Trae 里的新 token 永远读不到，
+ * 表现就是 CodeBuddy 本身登录正常、这里点「重新读取」却怎么都修不好。
+ */
 async function readAutoToken() {
     const hosts = hostCandidates();
     if (hosts.length === 0) {
+        logAuth(`auto-read unsupported on platform=${process.platform}`);
         return { note: "auto-read unsupported on this platform" };
     }
-    let sawDb = false;
+    logAuth(`auto-read start: platform=${process.platform} preferred=${preferredHostLabel ?? "-"} ` +
+        `hosts=${hosts.map((h) => h.label).join(",")}`);
+    const now = Date.now();
+    let sawSecret = false;
     /** 记录最后一个失败原因，便于用户/排查时看到具体卡在哪一步 */
     let lastError;
+    /** 全部宿主都过期时的兜底：取 exp 最大的一条 */
+    let expiredBest;
     for (const host of hosts) {
         try {
-            const enc = await readEncryptedSecret(host.dbPath);
-            if (!enc)
+            const encs = await readEncryptedSecrets(host.dbPath);
+            if (encs.length === 0) {
+                logAuth(`host ${host.label}: no secret (${host.dbPath})`);
                 continue;
-            sawDb = true;
+            }
+            sawSecret = true;
+            logAuth(`host ${host.label}: found ${encs.length} secret(s)`);
             let key;
             if (process.platform === "win32") {
                 // DPAPI 不会弹窗，失败时可以安全地继续尝试其它宿主
                 const r = await readWindowsKey(host.localStatePath ?? "");
                 if (r.error) {
                     lastError = r.error;
+                    logAuth(`host ${host.label}: ${r.error}`);
                     continue;
                 }
                 key = r.key;
@@ -389,33 +499,72 @@ async function readAutoToken() {
                 // 这一步不会弹授权框，因此不会造成连环弹窗
                 if (r.notFound) {
                     lastError = "keychain item not found";
+                    logAuth(`host ${host.label}: keychain item not found`);
                     continue;
                 }
                 key = r.key;
                 // 条目存在但被拒（用户点了「拒绝」/ 超时）：立即停止，避免连环弹授权框
-                if (!key)
+                if (!key) {
+                    logAuth(`host ${host.label}: keychain access denied`);
+                    // 已经拿到别的宿主的过期 token 时，优先把已知信息带回去
+                    if (expiredBest)
+                        break;
                     return { note: "keychain access denied" };
+                }
             }
             if (!key) {
                 lastError = "credential store unavailable";
+                logAuth(`host ${host.label}: credential store unavailable`);
                 continue;
             }
-            const plain = decryptSecret(enc, key);
-            if (!plain) {
-                lastError = "failed to decrypt CodeBuddy session";
-                continue;
+            for (const enc of encs) {
+                const plain = decryptSecret(enc, key);
+                if (!plain) {
+                    lastError = "failed to decrypt CodeBuddy session";
+                    logAuth(`host ${host.label}: decrypt failed (${enc.length} bytes)`);
+                    continue;
+                }
+                const token = extractAccessToken(plain);
+                if (!token) {
+                    lastError = "accessToken not found in session";
+                    logAuth(`host ${host.label}: accessToken not found in decrypted session`);
+                    continue;
+                }
+                const expiresAt = jwtExpiry(token);
+                const hit = {
+                    token,
+                    expiresAt,
+                    profile: extractProfile(plain),
+                    host: host.label,
+                };
+                logAuth(`host ${host.label}: token exp=${fmtTime(expiresAt)} usable=${tokenUsable(expiresAt, now)}`);
+                if (tokenUsable(expiresAt, now)) {
+                    // 找到可用 token 立即返回：当前 IDE 优先，跨宿主只作为兜底
+                    return { token, profile: hit.profile };
+                }
+                if (!expiredBest || (expiresAt ?? 0) > (expiredBest.expiresAt ?? 0)) {
+                    expiredBest = hit;
+                }
             }
-            const token = extractAccessToken(plain);
-            if (token)
-                return { token, profile: extractProfile(plain) };
-            lastError = "accessToken not found in session";
         }
         catch (e) {
             lastError = String(e?.message ?? e).slice(0, 120);
+            logAuth(`host ${host.label}: ${lastError}`);
         }
     }
-    if (!sawDb)
+    if (expiredBest) {
+        logAuth(`auto-read: all tokens expired, newest from ${expiredBest.host}`);
+        return {
+            token: expiredBest.token,
+            profile: expiredBest.profile,
+            note: `auto token expired (${expiredBest.host})`,
+        };
+    }
+    if (!sawSecret) {
+        logAuth("auto-read: no CodeBuddy session found in any known host");
         return { note: "no CodeBuddy session found" };
+    }
+    logAuth(`auto-read failed: ${lastError ?? "failed to read CodeBuddy session"}`);
     return { note: lastError ?? "failed to read CodeBuddy session" };
 }
 let cache;
@@ -425,17 +574,33 @@ let storeRef;
 let autoReadBlocked = false;
 let lastAutoNote;
 /**
+ * 下一次 getAuth 必须绕过持久化缓存的标记。
+ *
+ * 为什么不能只靠删除 SecretStorage：`secrets.delete()` 是异步的，
+ * 旧实现 `void storeRef.set(undefined)` 后立刻 update，下一次 getAuth 很可能又把
+ * 还没删干净的旧 token 读回来——于是「重新读取登录态」看起来毫无作用。
+ */
+let forceReloadOnce = false;
+/**
  * 清空鉴权缓存。
  * @param allowCredentialRetry 是否允许下次再尝试读取系统凭据（默认否：失败过就不再打扰用户）
  */
-function invalidateAuth(allowCredentialRetry = false) {
+async function invalidateAuth(allowCredentialRetry = false) {
     cache = undefined;
     cacheAt = 0;
+    forceReloadOnce = true;
     if (allowCredentialRetry)
         autoReadBlocked = false;
     // 丢弃持久化缓存，强制重新判断（401 时旧 token 已不可信）
-    if (storeRef)
-        void storeRef.set(undefined).catch(() => undefined);
+    if (storeRef) {
+        try {
+            await storeRef.set(undefined);
+        }
+        catch {
+            /* 删除失败不阻塞：forceReloadOnce 仍保证本次会重读登录态 */
+        }
+    }
+    logAuth(`auth cache invalidated (allowCredentialRetry=${allowCredentialRetry})`);
 }
 /** 用户手动输入 token 后调用：解除封锁，允许下次重新尝试自动读取 */
 function resetAutoReadBlock() {
@@ -491,6 +656,9 @@ async function refreshProfile(state) {
  */
 async function getAuth(cfg) {
     const now = Date.now();
+    // 一次性消费「强制重读」标记：本次调用即使持久化缓存还在也必须重新读登录态
+    const forcedReload = forceReloadOnce;
+    forceReloadOnce = false;
     if (cache && now - cacheAt < CACHE_TTL_MS) {
         if (!cache.profile?.avatarUrl || profileStale(cache.profile, now)) {
             await refreshProfile(cache);
@@ -499,11 +667,12 @@ async function getAuth(cfg) {
     }
     const manualToken = (cfg.manualToken ?? "").trim();
     // 1. 持久化缓存：未临近过期就直接用，完全不需要访问系统凭据
-    if (storeRef) {
+    if (storeRef && !forcedReload) {
         const cached = await storeRef.get().catch(() => undefined);
         if (cached?.token) {
             const expiresAt = cached.expiresAt ?? jwtExpiry(cached.token);
             if (expiresAt == null || expiresAt > now + REFRESH_MARGIN_MS) {
+                logAuth(`persistent cache hit: exp=${fmtTime(expiresAt)}`);
                 cache = {
                     mode: "token-auto",
                     token: cached.token,
@@ -516,7 +685,11 @@ async function getAuth(cfg) {
                 cacheAt = now;
                 return cache;
             }
+            logAuth(`persistent cache ignored (near expiry): exp=${fmtTime(expiresAt)}`);
         }
+    }
+    else if (forcedReload) {
+        logAuth("persistent cache bypassed by force-reload");
     }
     // 2. 自动读取（失败过一次后本会话跳过）
     if (!autoReadBlocked) {
@@ -528,11 +701,12 @@ async function getAuth(cfg) {
                 if (storeRef) {
                     await storeRef.set({ token: auto.token, expiresAt, profile }).catch(() => undefined);
                 }
+                logAuth(`auto token accepted: exp=${fmtTime(expiresAt)}`);
                 cache = { mode: "token-auto", token: auto.token, expiresAt, profile };
                 cacheAt = now;
                 return cache;
             }
-            lastAutoNote = "auto token expired";
+            lastAutoNote = auto.note ?? "auto token expired";
         }
         else {
             lastAutoNote = auto.note;
@@ -559,6 +733,7 @@ async function getAuth(cfg) {
     }
     cache = { mode: "none", note: lastAutoNote };
     cacheAt = now;
+    logAuth(`no usable credentials: ${lastAutoNote ?? "-"}`);
     return cache;
 }
 /** 由鉴权状态生成请求头 */

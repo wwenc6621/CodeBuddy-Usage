@@ -34,6 +34,10 @@ system credential store:
   click **Always Allow**;
 - **Windows**: DPAPI (current-user scope) — decrypted directly, no interaction at all.
 
+> If several VS Code derivatives are installed (VS Code / CodeBuddy / Trae / Cursor / Qoder, …),
+> the extension reads the **current IDE** first, then other product directories by the most recent
+> `state.vscdb` write. An expired token never wins over a usable one.
+
 After that single read, the token is cached in the extension's own SecretStorage (using it needs no
 authorization), so **the system credential store is not touched again until the token nears expiry (~60 days)**.
 If a read fails, the extension will **not** keep prompting — it asks you to paste a token once instead.
@@ -83,6 +87,11 @@ Hovering the status bar shows today's status at the bottom, e.g. `✓ Checked in
 | The number never changes            | Click the status bar item to refresh manually                       |
 | It asks for keychain access (macOS)  | Click "Always Allow" the first time; if it still fails, paste an Access Token |
 | You use the international site      | Set `apiBase` to `https://www.workbuddy.ai`                         |
+| CodeBuddy is signed in, but "re-read sign-in state" does nothing (Windows, multiple IDEs) | Usually another product directory's stale token was picked up; run `CodeBuddy Usage: Show logs` and check `auto-read start` plus each host's `token exp=… usable=…` |
+
+To troubleshoot sign-in issues, run `CodeBuddy Usage: Show logs` from the Command Palette. The output
+channel records the candidate hosts for every read, token expiry, whether the cache was bypassed, and
+401 retries.
 
 ---
 

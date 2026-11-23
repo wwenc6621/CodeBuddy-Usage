@@ -5,6 +5,8 @@ import {
   getAuth,
   invalidateAuth,
   resetAutoReadBlock,
+  setAuthLogger,
+  setPreferredHost,
   TokenStore,
   useTokenStore,
   AuthState,
@@ -98,8 +100,50 @@ let lastBuddyClaimErrorDate = "";
  * 它不依赖任何响应字段，即使服务端在「已到达」时清空 depart_at / arrive_at 也不会漏领。
  */
 let lastBuddyWasTraveling = false;
-/** 防止并发 update 互相覆盖导致状态栏反复闪动/丢失 */
-let updating = false;
+/** 防止并发 update 互相覆盖导致状态栏反复闪动/丢失（并发调用复用同一个 Promise） */
+let updating: Promise<void> | undefined;
+
+/** 诊断日志输出面板（「CodeBuddy Usage: 显示日志」可打开） */
+let logChannel: vscode.OutputChannel | undefined;
+
+/** 写一条带时间戳的诊断日志；日志自身失败不影响主流程 */
+function log(message: string): void {
+  try {
+    logChannel?.appendLine(`[${new Date().toISOString()}] ${message}`);
+  } catch {
+    /* 忽略日志异常 */
+  }
+}
+
+/** 毫秒时间戳 → 便于阅读的本地时间；无值时返回 "-" */
+function fmtTime(ms?: number): string {
+  return ms == null ? "-" : new Date(ms).toLocaleString();
+}
+
+/**
+ * `vscode.env.appName` → 各 IDE 的 userData 产品目录名。
+ * 用途：让 auth.ts 优先读取**当前 IDE** 的 state.vscdb，避免多 IDE 并存时读到别的产品目录里的旧 token。
+ */
+const APP_NAME_TO_PRODUCT: Record<string, string> = {
+  "visual studio code": "Code",
+  "vs code": "Code",
+  "code": "Code",
+  "visual studio code insiders": "Code - Insiders",
+  "code - insiders": "Code - Insiders",
+  codebuddy: "CodeBuddy",
+  "codebuddy cn": "CodeBuddy CN",
+  trae: "Trae",
+  "trae cn": "Trae CN",
+  cursor: "Cursor",
+  kiro: "Kiro",
+  qoder: "Qoder",
+};
+
+/** 把当前 IDE 名称映射为产品目录名；未知名称返回 undefined */
+function currentProductName(): string | undefined {
+  const appName = (vscode.env.appName ?? "").trim().toLowerCase();
+  return APP_NAME_TO_PRODUCT[appName];
+}
 
 const DEFAULT_PACKAGE_CODES = [
   "TCACA_code_008_cfWoLwvjU4",
@@ -184,7 +228,9 @@ async function authFetch(url: string, init: RequestInit): Promise<Response> {
     };
     const resp = await fetch(url, { ...init, headers });
     if (resp.status === 401) {
-      invalidateAuth(true);
+      log(`HTTP 401 from ${url} (attempt ${attempt + 1}) — invalidating auth and retrying`);
+      // 必须 await：删除持久化缓存是异步的，不等待会在下一次 getAuth 里把旧 token 又读回来
+      await invalidateAuth(true);
       continue;
     }
     return resp;
@@ -675,9 +721,11 @@ async function fixAuth() {
 
   if (pick.action === "retry") {
     // allowCredentialRetry：清掉「本次会话不再读取系统凭据」的封锁，真正重读一次
-    invalidateAuth(true);
+    log("fixAuth: re-read CodeBuddy sign-in state (forced refresh)");
+    await invalidateAuth(true);
     resetAutoReadBlock();
-    await update();
+    // force=true：即使已有刷新在途也等它结束后再真正重读一次，避免这次点击被并发守卫吞掉
+    await update(true);
     // 重读后仍然是凭据异常 → 说明 CodeBuddy 自己也没登录，给一句明确结论，别让用户继续盲点
     if (statusBarItem.command === "codebuddyUsage.fixAuth") {
       vscode.window.showWarningMessage(
@@ -693,11 +741,11 @@ async function fixAuth() {
   if (pick.action === "clear") {
     await getConfig().update("accessToken", "", vscode.ConfigurationTarget.Global);
     resetAutoReadBlock();
-    invalidateAuth(true);
+    await invalidateAuth(true);
     vscode.window.showInformationMessage(
       t("CodeBuddy Usage: Access Token cleared, retrying auto-read")
     );
-    await update();
+    await update(true);
     return;
   }
   const apiBase = getConfig().get<string>("apiBase", "https://www.workbuddy.cn");
@@ -779,13 +827,37 @@ function notifyBuddyResult(buddy?: BuddyState) {
   }
 }
 
-async function update() {
+/**
+ * 刷新用量（并发安全入口）。
+ *
+ * @param force 为 true 时，若已有刷新在途会先等它结束、再重新刷新一次。
+ *              旧实现是 `if (updating) return`，「修复登录」正好撞上一次定时刷新时，
+ *              用户的点击会被直接吞掉，表现为点了完全没反应。
+ */
+async function update(force = false): Promise<void> {
   if (!statusBarItem) return;
 
-  // 已有刷新在途时直接复用结果，避免并发请求互相覆盖状态栏
-  if (updating) return;
+  const inflight = updating;
+  if (inflight) {
+    log(`update: refresh already in flight (force=${force})`);
+    if (!force) return inflight;
+    await inflight;
+  }
 
-  updating = true;
+  const task = runUpdate();
+  updating = task;
+  try {
+    await task;
+  } finally {
+    // 只有自己仍是最新任务时才清空，避免覆盖后来者的状态
+    if (updating === task) updating = undefined;
+  }
+}
+
+/** 真正执行一次刷新；并发控制统一由 update() 负责，不要直接调用 */
+async function runUpdate(): Promise<void> {
+  if (!statusBarItem) return;
+
   // 立即给出刷新反馈，避免点击后“无变化”的错觉
   statusBarItem.text = `${icon("sync~spin")} ${t("Refreshing…")}`;
   statusBarItem.tooltip = t("Fetching CodeBuddy usage…");
@@ -794,6 +866,10 @@ async function update() {
 
   try {
     lastAuth = await currentAuth();
+    log(
+      `update: auth mode=${lastAuth.mode} expires=${lastAuth.expiresAt ? fmtTime(lastAuth.expiresAt) : "-"} ` +
+        `note=${lastAuth.note ?? "-"}`
+    );
     const autoCheckin = getConfig().get<boolean>("autoCheckin", true);
     // 先签到 + 派喵喵领取积分，再拉取用量。
     // 否则用量接口会在积分到账前就返回，导致余量/总量不含本次领取的积分。
@@ -830,6 +906,7 @@ async function update() {
     notifyBuddyResult(buddy);
   } catch (e: any) {
     const msg = e?.message ?? String(e);
+    log(`update: failed: ${msg}`);
     if (msg === "NO_CREDENTIALS") {
       showAuthProblem("none");
     } else if (msg === "AUTH_EXPIRED") {
@@ -841,8 +918,6 @@ async function update() {
       statusBarItem.backgroundColor = new vscode.ThemeColor("statusBarItem.errorBackground");
       statusBarItem.show();
     }
-  } finally {
-    updating = false;
   }
 }
 
@@ -1089,7 +1164,8 @@ async function setAccessToken() {
 
   const trimmed = value.trim();
   await cfg.update("accessToken", trimmed, vscode.ConfigurationTarget.Global);
-  invalidateAuth();
+  // 持久化缓存里可能还是旧的自动读取 token，必须清掉再触发刷新
+  await invalidateAuth();
   // 清空手动值：解除钥匙串封锁，下次刷新重新尝试自动读取
   if (!trimmed) resetAutoReadBlock();
   vscode.window.showInformationMessage(
@@ -1097,7 +1173,7 @@ async function setAccessToken() {
       ? t("CodeBuddy Usage: Access Token saved")
       : t("CodeBuddy Usage: Access Token cleared, retrying auto-read")
   );
-  update();
+  await update(true);
 }
 
 /** 手动「领积分」：领取喵喵挣的积分（独立于自动流程，由悬浮框链接触发） */
@@ -1182,6 +1258,19 @@ async function buddyDepartCmd() {
 }
 
 export function activate(context: vscode.ExtensionContext) {
+  // 诊断日志面板：Windows 上登录态读取涉及 DPAPI / 多 IDE 目录 / WAL，出问题时需要能直接看到细节
+  logChannel = vscode.window.createOutputChannel("CodeBuddy Usage");
+  context.subscriptions.push(logChannel);
+  setAuthLogger((message) => log(`[auth] ${message}`));
+  // 优先读取当前 IDE 的 state.vscdb：同一台机器可能同时装着 VS Code / CodeBuddy / Trae，
+  // 各自目录下都可能残留一份旧登录态
+  const productName = currentProductName();
+  setPreferredHost(productName);
+  log(
+    `activate: appName="${vscode.env.appName}" product=${productName ?? "-"} ` +
+      `platform=${process.platform}`
+  );
+
   // 高优先级（>=100）保证在状态栏空间紧张时不被挤掉，从而稳定常驻显示
   statusBarItem = vscode.window.createStatusBarItem(
     vscode.StatusBarAlignment.Right,
@@ -1209,6 +1298,9 @@ export function activate(context: vscode.ExtensionContext) {
   );
   context.subscriptions.push(
     vscode.commands.registerCommand("codebuddyUsage.fixAuth", () => fixAuth())
+  );
+  context.subscriptions.push(
+    vscode.commands.registerCommand("codebuddyUsage.showLogs", () => logChannel?.show(true))
   );
   context.subscriptions.push(
     vscode.commands.registerCommand("codebuddyUsage.openUsagePage", () => {

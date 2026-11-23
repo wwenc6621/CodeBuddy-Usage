@@ -6,6 +6,7 @@
   "command.openUsagePage": "CodeBuddy Usage: 打开官网用量页",
   "command.buddyClaim": "CodeBuddy Usage: 喵喵领积分",
   "command.buddyDepart": "CodeBuddy Usage: 喵喵去旅行",
+  "command.showLogs": "CodeBuddy Usage: 显示日志",
   "config.title": "CodeBuddy Usage",
   "config.accessToken": "手动输入的 Access Token（JWT）。通常无需设置：扩展会自动读取 CodeBuddy 扩展的登录态（支持 macOS / Windows）。仅在自动读取失败时填写（未安装 CodeBuddy 扩展、Linux 系统、或系统凭据不可用）。仅存于本地",
   "config.refreshIntervalMinutes": "自动刷新间隔（分钟），0 表示不自动刷新",

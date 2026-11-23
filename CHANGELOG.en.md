@@ -4,6 +4,34 @@
 
 All notable changes are documented in this file.
 
+## [0.9.8]
+
+### Fixed
+
+- Fixed "CodeBuddy itself is signed in, but re-reading the sign-in state never works" on Windows:
+  the old code walked product directories in a fixed order and **returned the first host that yielded
+  a token**. With VS Code / CodeBuddy / Trae installed side by side, a stale token under
+  `%APPDATA%\Code` always won. The extension now reads the **current IDE** first, orders the remaining
+  hosts by the most recent database write, and **does not return an expired token** — it keeps looking
+  for a usable one and only falls back to the furthest-expiring token with an explicit note.
+- When a host contains several secrets with the same key (changed extension ID / historical writes),
+  they are now tried **newest first** instead of only the first one.
+- Fixed "re-read sign-in state" occasionally reading the old token back: `invalidateAuth()` now awaits
+  the persisted-cache deletion and marks a one-shot force reload, removing the async-delete race.
+- Fixed the "fix sign-in" click being swallowed by an in-flight scheduled refresh: refreshes are now
+  serialized through a Promise, and a forced refresh waits for the current one before re-reading.
+- Broadened the secret lookup SQL so it no longer depends on field order inside the key, which could
+  match nothing on some derivatives.
+- Added `-ExecutionPolicy Bypass` to the Windows PowerShell invocation so DPAPI decryption still works
+  under restrictive enterprise execution policies.
+- Accept `access_token` as well as `accessToken` in the sign-in payload.
+
+### Added
+
+- New command **`CodeBuddy Usage: Show logs`**: records candidate hosts, token expiry, cache
+  hit/bypass, 401 retries and failure reasons for troubleshooting on Windows.
+- `extensionKind` is set to `ui`, so Remote / WSL setups read the sign-in state on the local UI side.
+
 ## [0.9.6]
 
 ### Added

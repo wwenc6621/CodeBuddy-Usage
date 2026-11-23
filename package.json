@@ -3,7 +3,7 @@
   "displayName": "CodeBuddy Usage",
   "description": "%extension.description%",
   "publisher": "wwenc6621",
-  "version": "0.9.6",
+  "version": "0.9.8",
   "icon": "resources/icon.png",
   "license": "MIT",
   "keywords": [
@@ -37,6 +37,9 @@
   "activationEvents": [
     "onStartupFinished"
   ],
+  "extensionKind": [
+    "ui"
+  ],
   "main": "./out/extension.js",
   "l10n": "./l10n",
   "contributes": {
@@ -64,6 +67,10 @@
       {
         "command": "codebuddyUsage.buddyDepart",
         "title": "%command.buddyDepart%"
+      },
+      {
+        "command": "codebuddyUsage.showLogs",
+        "title": "%command.showLogs%"
       }
     ],
     "configuration": {
